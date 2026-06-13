@@ -149,6 +149,25 @@
   .count-pill{font:600 11px var(--mono);color:var(--ink-soft);background:var(--paper);border:1px solid var(--line);border-radius:999px;padding:1px 8px}
   footer{padding:14px 24px;color:var(--ink-soft);font-size:12px;border-top:1px solid var(--line)}
   code.inl{font:12px var(--mono);background:#EEF2F4;border-radius:4px;padding:1px 5px}
+
+  .presets .sep{width:1px;align-self:stretch;background:var(--line);margin:0 2px}
+  .presets button.cta{border-color:var(--argo);color:var(--argo);font-weight:600}
+  .presets button.cta:hover{background:var(--argo);color:#fff}
+
+  /* import modal */
+  .modal-backdrop{position:fixed;inset:0;background:rgba(16,32,43,.55);display:flex;align-items:center;justify-content:center;z-index:50;padding:20px}
+  .modal-backdrop[hidden]{display:none}
+  .modal{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px;width:min(680px,100%);max-height:90vh;overflow:auto;box-shadow:0 24px 70px rgba(0,0,0,.3)}
+  .modal h3{font-size:15px;font-weight:650;margin-bottom:8px}
+  .modal textarea{width:100%;height:240px;font:12.5px/1.5 var(--mono);border:1px solid var(--line);border-radius:8px;padding:10px;resize:vertical;color:var(--ink);background:#fff;margin-top:10px}
+  .modal textarea:focus{outline:2px solid var(--teal);outline-offset:0;border-color:var(--teal)}
+  .modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+  .warn-banner{font-size:12.5px;color:var(--deny);background:#FBEDEC;border:1px solid #F3CFCB;border-radius:7px;padding:8px 10px;margin-top:10px}
+
+  /* toast */
+  #toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%) translateY(8px);background:var(--ink);color:#fff;padding:10px 18px;border-radius:999px;font:600 12.5px var(--sans);box-shadow:0 10px 30px rgba(0,0,0,.25);z-index:60;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s}
+  #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  #toast.err{background:var(--deny)}
 </style>
 </head>
 <body>
@@ -161,10 +180,13 @@
   </div>
   <div class="spacer"></div>
   <div class="presets" aria-label="Presets">
+    <button class="cta" onclick="openImport()" title="Paste an existing policy.csv or argocd-rbac-cm ConfigMap and load it into the builder">⇪ Import config</button>
+    <span class="sep"></span>
     <button onclick="loadPreset('readonly')">Preset: Read-only org</button>
     <button onclick="loadPreset('devteam')">Preset: Dev team / project</button>
     <button onclick="loadPreset('ci')">Preset: CI deployer</button>
-    <button onclick="loadPreset('blank')">Clear all</button>
+    <span class="sep"></span>
+    <button onclick="resetAll()" title="Discard everything — including the browser-saved copy — and start from a clean slate">↺ Reset</button>
   </div>
 </header>
 
@@ -246,6 +268,25 @@
     </div>
   </div>
 </main>
+
+<div class="modal-backdrop" id="importModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="importTitle">
+    <h3 id="importTitle">Import existing config</h3>
+    <p class="note">Paste a <code class="inl">policy.csv</code> or a full <code class="inl">argocd-rbac-cm</code> ConfigMap (YAML). The builder is replaced with the parsed roles, grants and bindings.</p>
+    <div class="warn-banner" id="importWarn" hidden>⚠ You already have roles or bindings. Importing will <b>replace</b> your current builder.</div>
+    <textarea id="importText" spellcheck="false" placeholder="p, role:dev-team, applications, sync, team-a/*, allow
+g, my-org:team-a, role:dev-team
+
+# …or paste the whole argocd-rbac-cm ConfigMap YAML"></textarea>
+    <div id="importMsg" class="note"></div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeImport()">Cancel</button>
+      <button class="btn primary" id="importGo" onclick="doImport()">Parse &amp; load</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" role="status" aria-live="polite"></div>
 
 <script>
 /* ----------------------------- model ----------------------------- */
@@ -431,19 +472,22 @@ function render(){
       ${dup?'<div class="warn">Duplicate role name — lines will merge under one role.</div>':''}
       <div style="margin-top:10px">
         ${r.grants.map(g=>{
-          const meta = RESOURCES[g.resource];
+          const known = !!RESOURCES[g.resource];
+          const meta = known ? RESOURCES[g.resource] : {actions:[g.action], scoped:(g.object||'').includes('/')};
+          const resKeys = known ? Object.keys(RESOURCES) : [g.resource, ...Object.keys(RESOURCES)];
+          const acts = meta.actions.includes(g.action) ? meta.actions : [g.action, ...meta.actions];
           return `
           <div class="grant">
             <div>
               <label>Resource</label>
               <select onchange="upGrant(${r.id},${g.id},'resource',this.value)">
-                ${Object.keys(RESOURCES).map(k=>`<option ${k===g.resource?'selected':''}>${k}</option>`).join('')}
+                ${resKeys.map(k=>`<option ${k===g.resource?'selected':''}>${esc(k)}</option>`).join('')}
               </select>
             </div>
             <div>
               <label>Action</label>
               <select onchange="upGrant(${r.id},${g.id},'action',this.value)">
-                ${meta.actions.map(a=>`<option ${a===g.action?'selected':''}>${a}</option>`).join('')}
+                ${acts.map(a=>`<option ${a===g.action?'selected':''}>${esc(a)}</option>`).join('')}
               </select>
             </div>
             <div>
@@ -506,6 +550,7 @@ function renderOutput(){
   if(activeTab==='csv') el.innerHTML = hlCSV(buildCSV());
   else if(activeTab==='yaml') el.innerHTML = hlYAML(buildYAML());
   else el.innerHTML = `<span class="t-str">${esc(buildPatch())}</span>`.replace(/(#[^\n]*)/g,'<span class="t-comment">$1</span>');
+  saveState();
 }
 function setTab(t){
   activeTab = t;
@@ -562,8 +607,194 @@ function loadPreset(name){
   render();
 }
 
+/* --------------------------- persistence --------------------------- */
+const STORE_KEY = 'argocd-rbac-builder.v1';
+let storeReady = false;   // gate writes until the initial restore/boot is done
+
+function setDefaultSettings(){
+  document.getElementById('defRole').value = '';
+  document.getElementById('scopes').value = '[groups]';
+  document.getElementById('matchMode').value = 'glob';
+}
+function currentSettings(){
+  return {
+    defRole:   document.getElementById('defRole').value,
+    scopes:    document.getElementById('scopes').value,
+    matchMode: document.getElementById('matchMode').value,
+  };
+}
+function applySettings(s){
+  if(s && typeof s.defRole === 'string'){
+    const sel = document.getElementById('defRole');
+    // a custom policy.default has no <option> until render() rebuilds the list;
+    // inject it first so the assignment sticks and render() preserves it
+    if(s.defRole && ![...sel.options].some(o=>o.value===s.defRole)){
+      const o = document.createElement('option');
+      o.value = s.defRole; o.textContent = s.defRole;
+      sel.appendChild(o);
+    }
+    sel.value = s.defRole;
+  }
+  if(s && typeof s.scopes    === 'string') document.getElementById('scopes').value = s.scopes;
+  if(s && typeof s.matchMode === 'string') document.getElementById('matchMode').value = (s.matchMode==='regex'?'regex':'glob');
+}
+function saveState(){
+  if(!storeReady) return;
+  try{
+    localStorage.setItem(STORE_KEY, JSON.stringify({
+      v:1, roles:state.roles, bindings:state.bindings,
+      settings:currentSettings(), activeTab
+    }));
+  }catch(e){ /* storage unavailable (private mode / quota) — ignore */ }
+}
+function loadState(){
+  let data=null;
+  try{ data = JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); }catch(e){ data=null; }
+  if(!data || !Array.isArray(data.roles)) return false;
+  state = { roles:data.roles, bindings:Array.isArray(data.bindings)?data.bindings:[] };
+  // restore the id counter so freshly added rows don't collide with restored ids
+  let maxId=0;
+  for(const r of state.roles){ maxId=Math.max(maxId, r.id||0); for(const g of (r.grants||[])) maxId=Math.max(maxId, g.id||0); }
+  for(const b of state.bindings){ maxId=Math.max(maxId, b.id||0); }
+  uid = maxId;
+  if(data.settings) applySettings(data.settings);
+  if(data.activeTab) activeTab = data.activeTab;
+  document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active', b.dataset.tab===activeTab));
+  return true;
+}
+function resetAll(){
+  if(!confirm('Discard everything — including the browser-saved copy — and start from a clean slate?')) return;
+  try{ localStorage.removeItem(STORE_KEY); }catch(e){}
+  uid = 0;
+  state = { roles:[], bindings:[] };
+  setDefaultSettings();
+  activeTab = 'csv';
+  document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active', b.dataset.tab==='csv'));
+  render();
+  toast('Cleared — fresh start.');
+}
+
+/* ------------------------- import / parsing ------------------------ */
+/* Accepts a raw policy.csv or a full argocd-rbac-cm ConfigMap (YAML) and
+   reconstructs roles / grants / bindings plus ConfigMap-level settings. */
+function parseConfig(text){
+  const res = { roles:[], bindings:[], settings:{}, warnings:[], counts:{p:0,g:0,skipped:0} };
+  let csv = text;
+
+  const looksYAML = /^\s*policy\.csv\s*:/m.test(text) || /kind:\s*ConfigMap/i.test(text);
+  if(looksYAML){
+    const grab = key => {
+      const m = text.match(new RegExp('^\\s*'+key+'\\s*:\\s*"?([^"\\n]*?)"?\\s*$','m'));
+      return m ? m[1].trim() : null;
+    };
+    const def    = grab('policy\\.default');   if(def)    res.settings.defRole   = def;
+    const mode   = grab('policy\\.matchMode'); if(mode)   res.settings.matchMode = mode;
+    const scopes = grab('scopes');             if(scopes) res.settings.scopes    = scopes;
+
+    // pull the literal `policy.csv: |` block out of the YAML
+    const lines = text.split(/\r?\n/);
+    const idx = lines.findIndex(l=>/^\s*policy\.csv\s*:\s*[|>]/.test(l));
+    if(idx>=0){
+      const keyIndent = lines[idx].match(/^\s*/)[0].length;
+      const body=[]; let blockIndent=null;
+      for(let i=idx+1;i<lines.length;i++){
+        const l = lines[i];
+        if(l.trim()===''){ body.push(''); continue; }
+        const ind = l.match(/^\s*/)[0].length;
+        if(ind<=keyIndent) break;                  // dedent → block finished
+        if(blockIndent===null) blockIndent = ind;  // first content line sets the strip width
+        body.push(l.slice(blockIndent));
+      }
+      csv = body.join('\n');
+    } else {
+      csv = '';
+    }
+  }
+
+  const roleMap = new Map();
+  for(const raw of csv.split(/\r?\n/)){
+    const line = raw.trim();
+    if(!line || line.startsWith('#')) continue;
+    const parts = line.split(',').map(s=>s.trim());
+    if(parts[0]==='p'){
+      if(parts.length<5){ res.warnings.push('malformed p line: '+line); res.counts.skipped++; continue; }
+      const [, subj, resource, action, object] = parts;
+      const effect = parts[5]==='deny' ? 'deny' : 'allow';
+      if(!/^role:/.test(subj)){
+        res.warnings.push('skipped direct policy line (the builder only models role-based grants): '+line);
+        res.counts.skipped++; continue;
+      }
+      const name = subj.slice(5);
+      if(!roleMap.has(name)) roleMap.set(name, {id:id(), name, grants:[]});
+      roleMap.get(name).grants.push({id:id(), resource, action, object, effect});
+      res.counts.p++;
+    } else if(parts[0]==='g'){
+      if(parts.length<3 || !parts[1] || !parts[2]){ res.warnings.push('malformed g line: '+line); res.counts.skipped++; continue; }
+      res.bindings.push({id:id(), subject:parts[1], role:parts[2]});
+      res.counts.g++;
+    } else {
+      res.warnings.push('unrecognized line: '+line);
+      res.counts.skipped++;
+    }
+  }
+  res.roles = [...roleMap.values()];
+  return res;
+}
+
+function importMsg(m, err){
+  const el = document.getElementById('importMsg');
+  el.textContent = m || '';
+  el.className = err ? 'warn' : 'note';
+}
+function openImport(){
+  document.getElementById('importText').value = '';
+  importMsg('');
+  const nonEmpty = state.roles.length>0 || state.bindings.length>0;
+  document.getElementById('importWarn').hidden = !nonEmpty;
+  document.getElementById('importGo').textContent = nonEmpty ? 'Replace & load' : 'Parse & load';
+  document.getElementById('importModal').hidden = false;
+  document.getElementById('importText').focus();
+}
+function closeImport(){ document.getElementById('importModal').hidden = true; }
+function doImport(){
+  const text = document.getElementById('importText').value;
+  if(!text.trim()){ importMsg('Paste a policy.csv or ConfigMap first.', true); return; }
+  let res;
+  try{ res = parseConfig(text); }
+  catch(e){ importMsg('Could not parse that: '+e.message, true); return; }
+  if(!res.roles.length && !res.bindings.length && !Object.keys(res.settings).length){
+    importMsg('Found nothing to import — expected p/g lines or ConfigMap settings.', true); return;
+  }
+  state = { roles:res.roles, bindings:res.bindings };
+  setDefaultSettings();
+  applySettings(res.settings);
+  render();
+  closeImport();
+  let msg = `Imported ${res.roles.length} role${res.roles.length===1?'':'s'} and ${res.counts.g} binding${res.counts.g===1?'':'s'}.`;
+  if(res.counts.skipped) msg += ` ${res.counts.skipped} line${res.counts.skipped===1?'':'s'} skipped.`;
+  toast(msg);
+}
+
+/* ------------------------------ toast ------------------------------ */
+let toastTimer=null;
+function toast(msg, err){
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'show' + (err?' err':'');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=>{ el.className = err?'err':''; }, 3400);
+}
+
 /* ----------------------------- boot ----------------------------- */
-loadPreset('devteam');
+document.getElementById('importModal').addEventListener('click', e=>{ if(e.target.id==='importModal') closeImport(); });
+document.addEventListener('keydown', e=>{ if(e.key==='Escape' && !document.getElementById('importModal').hidden) closeImport(); });
+
+(function boot(){
+  if(loadState()) render();
+  else loadPreset('devteam');
+  storeReady = true;
+  saveState();
+})();
 </script>
 </body>
 </html>
